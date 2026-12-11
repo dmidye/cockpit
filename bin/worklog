@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Add a line to the day's work log, or print a day back.
+
+Claude Cockpit's work log already derives most of a day from the transcripts
+Claude Code writes, so nothing has to call this for the day to be useful. Use it
+for the things a transcript can't know: a decision, a milestone, an outcome.
+
+  worklog "Shipped APP-5809 -- search results now exclude archived items"
+  worklog "Opened PR 941" --kind pr --link https://github.com/...
+  worklog "Cut over the orders page size" \\
+          --detail "502s were silent; page size 300 -> 100 and a retry on 502."
+  worklog --show                 # today, as the log has it
+  worklog --show 2026-09-17      # any day
+  worklog --show --json
+
+One JSON object per line in ~/.claude/cockpit/worklog/YYYY-MM-DD.jsonl, appended
+with O_APPEND so concurrent sessions can never interleave mid-line.
+"""
+import argparse
+import datetime
+import json
+import os
+import sys
+
+HOME = os.path.expanduser("~")
+LOGDIR = os.path.join(HOME, ".claude", "cockpit", "worklog")
+
+KINDS = ("note", "pr", "ticket", "deploy", "release", "decision", "blocked")
+
+
+def day_file(date):
+    return os.path.join(LOGDIR, f"{date}.jsonl")
+
+
+def add(args):
+    text = " ".join(args.text).strip()
+    if not text:
+        sys.exit("worklog: nothing to log")
+    now = datetime.datetime.now()
+    rec = {
+        "id": f"n{int(now.timestamp() * 1000)}-{os.getpid()}",
+        "ts": int(now.timestamp() * 1000),
+        "kind": args.kind,
+        "text": text,
+        "detail": args.detail or "",
+        "cwd": args.cwd or os.getcwd(),
+        # Which session wrote it, when a session did. Cockpit shows this so you
+        # can tell a note you typed from one a session left behind.
+        "session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+        "link": args.link or "",
+    }
+    os.makedirs(LOGDIR, exist_ok=True)
+    path = day_file(now.strftime("%Y-%m-%d"))
+    with open(path, "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    if not args.quiet:
+        print(f"logged to {path}")
+
+
+def show(args):
+    date = args.show if isinstance(args.show, str) else None
+    date = date or datetime.date.today().strftime("%Y-%m-%d")
+    path = day_file(date)
+    rows = []
+    if os.path.exists(path):
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print(f"{date}: no hand-written notes (Cockpit still derives the day's "
+              f"sessions from the transcripts)")
+        return
+    print(date)
+    for r in rows:
+        when = datetime.datetime.fromtimestamp(r.get("ts", 0) / 1000).strftime("%H:%M")
+        kind = r.get("kind", "note")
+        tag = "" if kind == "note" else f"[{kind}] "
+        print(f"  {when}  {tag}{r.get('text','')}")
+        if r.get("detail"):
+            for line in r["detail"].splitlines():
+                print(f"          {line}")
+        if r.get("link"):
+            print(f"          {r['link']}")
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="worklog",
+        description="Add a line to today's work log, or print a day back.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__.split("\n\n", 1)[1],
+    )
+    p.add_argument("text", nargs="*", help="the one-sentence blurb")
+    p.add_argument("--detail", "-d", help="the longer half, shown when expanded")
+    p.add_argument("--kind", "-k", default="note", choices=KINDS, help="what kind of entry")
+    p.add_argument("--link", "-l", help="a URL worth keeping (PR, ticket, build)")
+    p.add_argument("--cwd", help="the project it belongs to (default: $PWD)")
+    p.add_argument("--quiet", "-q", action="store_true", help="say nothing on success")
+    p.add_argument("--json", action="store_true", help="with --show, print raw JSON")
+    p.add_argument("--show", nargs="?", const=True, metavar="DATE",
+                   help="print a day's notes instead of adding one")
+    args = p.parse_args()
+
+    if args.show:
+        show(args)
+    elif args.text:
+        add(args)
+    else:
+        p.print_help()
+
+
+if __name__ == "__main__":
+    main()

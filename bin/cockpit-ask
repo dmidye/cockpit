@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Ask the user a question on Claude Cockpit's Questions page, by number.
+
+A question at the end of a reply looks like a finished turn in Cockpit, and gets
+buried. Filed here, it gets a number and a place on Cockpit's Questions page.
+The user answers there, and Cockpit types the answer into this session's tab as one
+line with the number and the question:
+
+    Q12 (Post the launch-check 4 comment on APP-6226?): yes
+
+  cockpit-ask "Post the launch-check 4 comment on APP-6226?" --option yes --option no
+  cockpit-ask "Index the backfill by block or by tx hash?" --detail "Block is 3x faster; ..."
+  cockpit-ask list            # this session's questions (--all: every open one)
+  cockpit-ask show 12
+  cockpit-ask withdraw 12     # this session no longer needs the answer
+  cockpit-ask close 12        # the user answered in this tab instead
+
+The question must say what is being decided when it is read alone: name the ticket,
+PR, file or action. One line, at most 200 characters; background goes in --detail.
+After filing it, end your turn: the answer arrives as a new message.
+
+Every question also offers the answer "I don't understand and need more info",
+added last by this tool, so give at most 5 options of your own. When that is the
+answer, file a new question for the same decision, explained very simply (as if
+to a 12-year-old), that says which question it replaces.
+
+Exit codes: 0 ok; 2 bad arguments; 3 not run from a Claude Code session; 4 the list
+could not be read or written; 5 no such question, not this session's, or not open.
+"""
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import unicodedata
+from contextlib import contextmanager
+
+HOME = os.path.expanduser("~")
+DEFAULT_DIR = os.path.join(HOME, ".claude", "cockpit")
+DIR = os.environ.get("COCKPIT_DIR") or DEFAULT_DIR
+# Tests point COCKPIT_DIR at a throwaway folder; only there may COCKPIT_ASK_AS
+# stand in for the session that asks.
+THROWAWAY = os.path.realpath(DIR) != os.path.realpath(DEFAULT_DIR)
+STORE = os.path.join(DIR, "questions.json")
+LOCK = os.path.join(DIR, "questions.lock")
+REGISTRY = os.path.join(HOME, ".claude", "sessions")
+
+# Kept in step with questions.rs.
+MAX_QUESTION = 200
+MIN_QUESTION = 12
+MAX_DETAIL = 4000
+MAX_OPTION = 60
+MAX_OPTIONS = 6
+# Offered last on every question (2026-12-09). It takes one of the MAX_OPTIONS
+# places, so a session gives at most MAX_OPTIONS - 1 options of its own.
+DONT_UNDERSTAND = "I don't understand and need more info"
+KEEP_MS = 14 * 86_400_000
+
+# Bidi controls, zero-width spaces and joiners, the soft hyphen, the byte order mark.
+INVISIBLE = (set(range(0x200B, 0x2010)) | set(range(0x202A, 0x202F)) | set(range(0x2060, 0x2065))
+             | set(range(0x2066, 0x206A)) | {0x00AD, 0xFEFF})
+
+
+class Refused(Exception):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def hidden(c):
+    return unicodedata.category(c) == "Cc" or ord(c) in INVISIBLE
+
+
+def one_line(s, limit):
+    """`s` as one line: whitespace runs become one space; control and invisible
+    characters go; at most `limit` characters, cut with '...'."""
+    out, gap = [], False
+    for c in s:
+        if c.isspace():
+            gap = True
+            continue
+        if hidden(c):
+            continue
+        if gap and out:
+            out.append(" ")
+        gap = False
+        out.append(c)
+    text = "".join(out)
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+def clean_detail(s):
+    lines = [one_line(line, MAX_DETAIL) for line in s.replace("\r\n", "\n").split("\n")]
+    text = "\n".join(lines).strip("\n")
+    return text if len(text) <= MAX_DETAIL else text[: MAX_DETAIL - 3].rstrip() + "..."
+
+
+# --- who is asking ----------------------------------------------------------------
+
+def process_table():
+    out = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid=,comm="],
+                         capture_output=True, text=True).stdout
+    table = {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return table
+
+
+def ancestors(table):
+    chain, pid = [], os.getppid()
+    while pid > 1 and pid not in chain and len(chain) < 64:
+        chain.append(pid)
+        pid = table.get(pid, (0, ""))[0]
+    return chain
+
+
+def registry_record(pid):
+    try:
+        with open(os.path.join(REGISTRY, f"{pid}.json")) as fh:
+            rec = json.load(fh)
+    except Exception:
+        return None
+    return rec if rec.get("pid") == pid and rec.get("sessionId") else None
+
+
+def under_cockpit(pids, table):
+    return any(os.path.basename(table.get(p, (0, ""))[1]) == "claude-cockpit" for p in pids)
+
+
+def whoami():
+    """The Claude Code session this runs in, found among this process's own
+    ancestors, so a session can only ask, withdraw or close as itself."""
+    if THROWAWAY and os.environ.get("COCKPIT_ASK_AS"):
+        sid, pid, name = os.environ["COCKPIT_ASK_AS"].split(":", 2)
+        return {"sessionId": sid, "pid": int(pid), "name": name, "cwd": os.getcwd(),
+                "inCockpit": True}
+    table = process_table()
+    chain = ancestors(table)
+    for i, pid in enumerate(chain):
+        rec = registry_record(pid)
+        if rec:
+            return {"sessionId": rec["sessionId"], "pid": pid, "name": rec.get("name") or "",
+                    "cwd": rec.get("cwd") or os.getcwd(),
+                    "inCockpit": under_cockpit(chain[i + 1:], table)}
+    # A headless claude (a Cockpit chat tab) may keep no registry file.
+    env_pid = int(os.environ.get("CLAUDE_PID") or 0)
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    if env_pid in chain and sid:
+        i = chain.index(env_pid)
+        return {"sessionId": sid, "pid": env_pid, "name": "", "cwd": os.getcwd(),
+                "inCockpit": under_cockpit(chain[i + 1:], table)}
+    return None
+
+
+def cockpit_running():
+    # -a: macOS pgrep leaves out the caller's own ancestors, and Cockpit is one.
+    return subprocess.run(["pgrep", "-a", "-x", "claude-cockpit"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+# --- the list ---------------------------------------------------------------------
+
+def next_number(data):
+    top = max((q.get("n", 0) for q in data["questions"] if isinstance(q, dict)), default=0)
+    return max(int(data.get("next") or 0), top + 1)
+
+
+def read_store():
+    try:
+        with open(STORE, encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return {"version": 1, "next": 1, "questions": []}
+    except OSError as e:
+        raise Refused(f"can't read {STORE}: {e}", 4)
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise Refused(f"{STORE} is not a questions list ({e}). Leaving it alone.", 4)
+    if not isinstance(data, dict) or not isinstance(data.get("questions", []), list):
+        raise Refused(f"{STORE} is not a questions list. Leaving it alone.", 4)
+    data.setdefault("questions", [])
+    data["next"] = next_number(data)
+    return data
+
+
+@contextmanager
+def locked():
+    """The flock Cockpit takes too (questions.rs), on a file never replaced."""
+    os.makedirs(DIR, exist_ok=True)
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        deadline = time.time() + 5
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > deadline:
+                    raise Refused("another process has held the questions list for 5s", 4)
+                time.sleep(0.025)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def is_live(q):
+    if q.get("state") == "open":
+        return True
+    if q.get("state") == "answered":
+        a = q.get("answer")
+        return a is None or a.get("delivery") == "pending"
+    return False
+
+
+def last_change(q):
+    a = q.get("answer") or {}
+    c = q.get("closed") or {}
+    return max(q.get("askedAtMs") or 0, a.get("atMs") or 0, a.get("typedAtMs") or 0,
+               a.get("deliveredAtMs") or 0, c.get("atMs") or 0)
+
+
+def edit(change):
+    """Read the list under the lock, apply `change`, write it back by a rename.
+    Nothing is written if `change` raises."""
+    with locked():
+        data = read_store()
+        result = change(data)
+        now = now_ms()
+        data["version"] = max(int(data.get("version") or 0), 1)
+        data["next"] = next_number(data)
+        data["questions"] = [q for q in data["questions"]
+                             if is_live(q) or now - last_change(q) < KEEP_MS]
+        tmp = f"{STORE}.{os.getpid()}.part"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp, STORE)
+        return result
+
+
+def find(data, n):
+    for q in data["questions"]:
+        if q.get("n") == n:
+            return q
+    raise Refused(f"There is no Q{n} on the list.", 5)
+
+
+def mine(q, me):
+    return q.get("sessionId") == me["sessionId"]
+
+
+def status(q):
+    st = q.get("state", "")
+    a = q.get("answer") or {}
+    if st == "answered":
+        d = a.get("delivery")
+        if d == "pending":
+            return "answered on the page, waiting to be typed into the asking tab"
+        if d == "typed":
+            return "answered; typed into the asking tab"
+        if d in ("delivered", "checked"):
+            return f"answered: {a.get('text', '')}"
+        if d == "unconfirmed":
+            return f"answered ({a.get('text', '')}), but the typed line has not shown up in the session"
+        return "answered"
+    if st in ("withdrawn", "closed", "dismissed"):
+        note = (q.get("closed") or {}).get("note")
+        return st + (f": {note}" if note else "")
+    return st
+
+
+def ago(ms):
+    s = max(0, (now_ms() - (ms or 0)) // 1000)
+    if s < 60:
+        return f"{s}s ago"
+    if s < 3600:
+        return f"{s // 60}m ago"
+    if s < 86400:
+        return f"{s // 3600}h {s % 3600 // 60}m ago"
+    return f"{s // 86400}d ago"
+
+
+# --- commands ---------------------------------------------------------------------
+
+def need_me():
+    me = whoami()
+    if not me:
+        raise Refused("Not run from a Claude Code session: the answer would have nowhere to go.", 3)
+    return me
+
+
+def cmd_ask(argv):
+    ap = argparse.ArgumentParser(prog="cockpit-ask", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("question", help="one line that says what is being decided")
+    ap.add_argument("--detail", default="", help="background for the user, shown on the page only")
+    ap.add_argument("--option", action="append", default=[],
+                    help="a suggested answer (repeatable, at most 5); clicking it fills the answer "
+                         f"in. \"{DONT_UNDERSTAND}\" is added last on every question.")
+    args = ap.parse_args(argv)
+
+    question = one_line(args.question, 10 * MAX_QUESTION)
+    if len(question) > MAX_QUESTION:
+        raise Refused(f"The question is {len(question)} characters; keep it to one line of at most "
+                      f"{MAX_QUESTION} that says what is being decided, and put background in --detail.", 2)
+    if len(question) < MIN_QUESTION:
+        raise Refused("Too short to read alone. Say what is being decided: name the ticket, PR, file "
+                      "or action.", 2)
+    options = []
+    for o in args.option:
+        o = one_line(o, MAX_OPTION)
+        if o and o not in options and o.casefold() != DONT_UNDERSTAND.casefold():
+            options.append(o)
+    if len(options) > MAX_OPTIONS - 1:
+        raise Refused(f"At most {MAX_OPTIONS - 1} options: \"{DONT_UNDERSTAND}\" is added as the last "
+                      f"one on every question.", 2)
+    options.append(DONT_UNDERSTAND)
+    detail = clean_detail(args.detail)
+    me = need_me()
+
+    def add(data):
+        n = next_number(data)
+        q = {"n": n, "question": question, "askedAtMs": now_ms(), "sessionId": me["sessionId"],
+             "pid": me["pid"], "name": me["name"], "cwd": me["cwd"], "state": "open"}
+        if detail:
+            q["detail"] = detail
+        if options:
+            q["options"] = options
+        data["questions"].append(q)
+        data["next"] = n + 1
+        return n
+
+    n = edit(add)
+    print(f"Q{n} filed on Cockpit's Questions page. The user's answer will be typed into this session as:")
+    print(f"  Q{n} ({question}): <their answer>")
+    print(f'If the answer is "{DONT_UNDERSTAND}": file a new question for the same decision, '
+          f'explained very simply (as if to a 12-year-old), that says it replaces Q{n}. Do nothing '
+          f'Q{n} asked about until the new one is answered.')
+    print(f'End your reply with "Q{n}: {question}", then end your turn. Do not wait or poll.')
+    if not me["inCockpit"]:
+        print(f"Note: this session is not a Cockpit tab, so Cockpit can't type the answer here. "
+              f"The user sees Q{n} on the page and answers in this window.", file=sys.stderr)
+    elif not THROWAWAY and not cockpit_running():
+        print(f"Note: Cockpit isn't running. The user sees Q{n} when it starts.", file=sys.stderr)
+    return 0
+
+
+def cmd_list(argv):
+    ap = argparse.ArgumentParser(prog="cockpit-ask list")
+    ap.add_argument("--all", action="store_true", help="every open question, from any session")
+    args = ap.parse_args(argv)
+    data = read_store()
+    if args.all:
+        rows = [q for q in data["questions"] if is_live(q)]
+    else:
+        me = need_me()
+        rows = [q for q in data["questions"] if mine(q, me)]
+    if not rows:
+        print("No questions." if not args.all else "No open questions.")
+        return 0
+    for q in sorted(rows, key=lambda q: q.get("n", 0)):
+        who = f"  [{q.get('name') or q.get('sessionId', '')[:8]}]" if args.all else ""
+        print(f"Q{q.get('n')}  {ago(q.get('askedAtMs'))}{who}  {q.get('question', '')}")
+        print(f"      {status(q)}")
+    return 0
+
+
+def cmd_show(argv):
+    ap = argparse.ArgumentParser(prog="cockpit-ask show")
+    ap.add_argument("n", type=int)
+    args = ap.parse_args(argv)
+    q = find(read_store(), args.n)
+    print(f"Q{q.get('n')}: {q.get('question', '')}")
+    print(f"  asked {ago(q.get('askedAtMs'))} by {q.get('name') or '?'} ({q.get('sessionId', '')})")
+    print(f"  {status(q)}")
+    if q.get("options"):
+        print("  options: " + " | ".join(q["options"]))
+    if q.get("detail"):
+        print("  detail:")
+        for line in q["detail"].split("\n"):
+            print("    " + line)
+    return 0
+
+
+def close_as(state, argv):
+    ap = argparse.ArgumentParser(prog=f"cockpit-ask {'withdraw' if state == 'withdrawn' else 'close'}")
+    ap.add_argument("n", type=int)
+    ap.add_argument("--note", default="", help="one line, shown on the page")
+    args = ap.parse_args(argv)
+    me = need_me()
+    note = one_line(args.note, MAX_OPTION * 2)
+
+    def change(data):
+        q = find(data, args.n)
+        if not mine(q, me):
+            raise Refused(f"Q{args.n} was asked by another session ({q.get('name') or q.get('sessionId')}).", 5)
+        if q.get("state") == "answered":
+            raise Refused(f"The user answered Q{args.n} on Cockpit's Questions page; their answer is typed "
+                          f"into this tab. Not changed.", 5)
+        if q.get("state") != "open":
+            raise Refused(f"Q{args.n} is {q.get('state')} already.", 5)
+        q["state"] = state
+        q["closed"] = {"atMs": now_ms(), "by": "session"}
+        if note:
+            q["closed"]["note"] = note
+
+    edit(change)
+    print(f"Q{args.n} {state}.")
+    return 0
+
+
+SUBCOMMANDS = {
+    "list": cmd_list,
+    "show": cmd_show,
+    "withdraw": lambda argv: close_as("withdrawn", argv),
+    "close": lambda argv: close_as("closed", argv),
+}
+
+
+def main(argv):
+    try:
+        if argv and argv[0] in SUBCOMMANDS:
+            return SUBCOMMANDS[argv[0]](argv[1:])
+        return cmd_ask(argv)
+    except Refused as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
